@@ -143,7 +143,7 @@ def target_specific_ridge(
     n_targets = fingerprints.shape[1]
     n_networks = design.shape[1]
     beta = np.zeros((n_targets, n_networks), dtype=np.float64)
-    r2 = np.zeros((n_targets,), dtype=np.float32)
+    r2 = np.full((n_targets,), np.nan, dtype=np.float32)
     eye = np.eye(n_networks, dtype=np.float64)
     for target, keep in enumerate(retained):
         if not np.any(keep):
@@ -158,7 +158,8 @@ def target_specific_ridge(
         ss_res = float(residual @ residual)
         centered = y - y.mean()
         ss_tot = float(centered @ centered)
-        r2[target] = np.float32(1.0 - ss_res / max(ss_tot, 1e-8))
+        if np.ptp(y) > 0:
+            r2[target] = np.float32(1.0 - ss_res / ss_tot)
     return beta, r2
 
 
@@ -226,8 +227,6 @@ def main() -> int:
     cortex_idx = np.asarray(cortex_idx, dtype=np.int32)
     n_gray, n_time = data.shape
     n_cort = cortex_idx.size
-    cortex_pos = np.full((n_gray,), -1, dtype=np.int32)
-    cortex_pos[cortex_idx] = np.arange(n_cort, dtype=np.int32)
 
     pri = sio.loadmat(args.priors_mat, squeeze_me=True, struct_as_record=False)["Priors"]
     pri_fc = np.asarray(pri.FC, dtype=np.float32)
@@ -251,14 +250,29 @@ def main() -> int:
     selected = parse_structures(axis, args.brain_structures_csv)
     if not selected.any():
         selected[:] = True
-    valid_signal = np.isfinite(data).all(axis=1) & (np.std(data, axis=1) > 1e-8)
-    if not valid_signal[cortex_idx].all():
-        raise ValueError("Cortical FC features contain nonfinite or constant time series")
+    finite = np.isfinite(data).all(axis=1)
+    if not finite[cortex_idx].all():
+        raise ValueError("Cortical FC features contain nonfinite time series")
+    valid_signal = np.zeros(n_gray, dtype=bool)
+    # Accumulate in double precision so a constant nonzero float32 row also
+    # has zero SD. Bound the temporary allocation for long concatenations.
+    for start in range(0, n_gray, 256):
+        rows = np.flatnonzero(finite[start:start + 256]) + start
+        valid_signal[rows] = np.std(data[rows], axis=1, dtype=np.float64) > 1e-8
+    valid_cortex = valid_signal[cortex_idx]
+    feature_idx = cortex_idx[valid_cortex]
+    if feature_idx.size == 0:
+        raise ValueError("No usable cortical FC features after excluding constant time series")
+    excluded_cortical = int(n_cort - feature_idx.size)
+    print(f"[ridge] using {feature_idx.size}/{n_cort} cortical FC features "
+          f"(excluded {excluded_cortical} with SD <= 1e-8)", flush=True)
+    cortex_pos = np.full(n_gray, -1, dtype=np.int32)
+    cortex_pos[feature_idx] = np.arange(feature_idx.size, dtype=np.int32)
     good_idx = np.where(selected & valid_signal)[0]
 
     # Prepare design
-    x_cort = zscore_rows(data[cortex_idx, :].astype(np.float64))
-    a = pri_fc.astype(np.float64)
+    x_cort = zscore_rows(data[feature_idx, :].astype(np.float64))
+    a = pri_fc[valid_cortex].astype(np.float64)
     a = a - a.mean(axis=0, keepdims=True)
     a /= np.maximum(np.sqrt((a * a).sum(axis=0, keepdims=True)), 1e-8)
 
@@ -298,6 +312,11 @@ def main() -> int:
             raise ValueError('FC moment cache does not match input/exclusion binding')
         if moments['energy'].shape != (n_gray,) or moments['row_sum'].shape != (n_gray,):
             raise ValueError('FC moment cache shape mismatch')
+        if excluded_cortical:
+            # Existing caches have no feature-mask binding.
+            moments.close()
+            moments = None
+            print("[ridge] recomputing FC moments on usable cortical features")
 
     if args.fit_r2_mode == "skip" and (
         int(args.fc_demean) == 1 or int(args.positive_fc_only) == 1
@@ -308,7 +327,7 @@ def main() -> int:
     local_indices = None
     if args.local_kernel == 'auto' and (args.fit_r2_mode == 'skip' or moments is not None):
         from pfm_ridge_local import local_terms
-        local_indices = [np.flatnonzero(np.asarray(dist[gi, cortex_idx]) <= args.local_exclusion_mm) for gi in cortex_idx]
+        local_indices = [np.flatnonzero(np.asarray(dist[gi, feature_idx]) <= args.local_exclusion_mm) for gi in feature_idx]
         native_terms = local_terms(x_cort, a, local_indices, outdir/'native_cache')
         print('[ridge] local correction kernel:', 'compiled' if native_terms is not None else 'numpy', flush=True)
 
@@ -320,7 +339,7 @@ def main() -> int:
         retained = []
         excluded = []
         for c, gi in enumerate(g):
-            keep = np.ones((n_cort,), dtype=bool)
+            keep = np.ones(feature_idx.size, dtype=bool)
             pos = int(cortex_pos[gi])
             if pos >= 0:
                 # Distance rows follow the target order and are read sequentially.
@@ -329,7 +348,7 @@ def main() -> int:
                     keep[local] = False
                     grams[c] -= native_terms[1][pos]
                 else:
-                    keep &= np.asarray(dist[gi, cortex_idx]) > args.local_exclusion_mm
+                    keep &= np.asarray(dist[gi, feature_idx]) > args.local_exclusion_mm
                     local = np.flatnonzero(~keep)
                     grams[c] -= a[local].T @ a[local]
             else:
@@ -370,8 +389,9 @@ def main() -> int:
                 counts = np.asarray([np.sum(k) for k in retained])
                 total = ss - np.sum(m, axis=0)**2 / np.maximum(counts, 1)
                 residual = ss - 2*np.sum(beta*projection, axis=1) + np.einsum('bi,bij,bj->b', beta, grams, beta)
-                r2_chunk = (1 - residual / np.maximum(total, 1e-8)).astype(np.float32)
-                r2_chunk[counts == 0] = 0
+                # A constant retained fingerprint has undefined template fit.
+                defined = (counts > 1) & (total > np.finfo(float).eps * counts * ss)
+                r2_chunk = 1 - np.divide(residual, total, out=np.full(g.size, np.nan), where=defined)
             r2[g] = r2_chunk
         else:
             # Exact fast path for labels: project directly onto the small network
@@ -389,7 +409,8 @@ def main() -> int:
                 count = np.asarray([np.sum(k) for k in retained])
                 total = energy - moments['row_sum'][g]**2 / np.maximum(count, 1)
                 residual = energy - 2*np.sum(beta*projection, axis=1) + np.einsum('bi,bij,bj->b', beta, grams, beta)
-                r2[g] = 1 - residual / np.maximum(total, 1e-8)
+                defined = (count > 1) & (total > np.finfo(float).eps * count * energy)
+                r2[g] = 1 - np.divide(residual, total, out=np.full(g.size, np.nan), where=defined)
         beta_mu = beta.mean(axis=1, keepdims=True)
         beta_sd = np.maximum(beta.std(axis=1, keepdims=True), 1e-8)
         beta_z = (beta - beta_mu) / beta_sd
@@ -451,6 +472,8 @@ def main() -> int:
                       input_bytes=Path(args.in_cifti).stat().st_size,
                       input_mtime_ns=Path(args.in_cifti).stat().st_mtime_ns,
                       mapped_grayordinates=int(len(good_idx)),
+                      usable_cortical_features=int(feature_idx.size),
+                      excluded_low_variance_cortical_features=excluded_cortical,
                       local_kernel='compiled' if native_terms is not None else 'numpy',
                       interpretation='WTA and normalized fused scores; softmax weights are not calibrated assignment probabilities.')
     (outdir / f'{args.outfile}_Mapping.json').write_text(json.dumps(provenance, indent=2)+'\n')
