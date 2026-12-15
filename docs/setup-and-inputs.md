@@ -70,6 +70,65 @@ bash bin/mefmri_import.sh /path/to/bids 06 /path/to/study/ME06 --task rest --mod
 The backend-specific scripts remain available for advanced/debug use:
 `bin/mefmri_import_raw.sh` and `bin/mefmri_import_bids.sh`.
 
+## Optional de-identified export
+
+Keep the import destination in restricted storage. To create a second, coded
+directory of organized imaging inputs after raw or BIDS import, append
+`--de-identify /exports/SUB001` to the normal
+`bin/mefmri_import.sh` command. The export defaults to FSL `fsl_deface`.
+A raw dry run previews import only. If NORDIC is queued, finish
+its jobs first and then use the existing-subject command below.
+
+```bash
+export PIPELINE_PYTHON=/path/to/mefmri_env/bin/python
+bash bin/mefmri_import.sh --de-identify-only /private/SUB001 /exports/SUB001
+
+# Scramble foreground facial tissue on the original grid.
+bash bin/mefmri_import.sh --de-identify-only /private/SUB001 /exports/SUB001_scrambled --face-method scramble
+```
+
+Either command also accepts a single **T1w .nii.gz** as its source. The
+destination must be new. The exporter builds a private staging directory and
+publishes the completed export together. It can be retried from the private
+subject without repeating import, NORDIC or preprocessing.
+
+* **Deface** uses FSL's `fslreorient2std` and `fsl_deface`. It maps the facial
+  mask back to the native T1w grid and zeros masked voxels. For T2w it transfers
+  the T1w mask with six-degree-of-freedom registration and nearest-neighbor
+  interpolation.
+* **Scramble** shuffles existing foreground intensities in a shallow band of
+  face and ear tissue. FSL BET locates the brain on a 2 mm working grid;
+  Python detects the outer head surface, excludes a buffer around the brain,
+  and maps the selection to the original T1w grid. Each T2w uses a rigidly
+  transferred mask and its own foreground intensities. Each image gets a fresh
+  random permutation. The input voxel histogram, locations of all zeros, and
+  values outside the selected tissue are preserved. The anatomy sidecar records
+  `FaceScrambled: true`. The outer head shape can remain recognizable. Review
+  the images before sharing; this experimental option has not been validated
+  against re-identification.
+* **MiDeFace** (`--face-method mideface`) uses official MiDeFace in an external FreeSurfer installation
+  (lab version 8.1.0). Its atlas, SAMSEG, compiled tools and valid FreeSurfer
+  license are required on the machine running this option. The export
+  initializes its environment in a child process. Set `MIDEFACE_THREADS` to
+  control MiDeFace threads. For T2w it uses `mri_coreg` and `mideface --apply`.
+  Each T1w gets its own mask. Each T2w is registered to its same-numbered
+  T1w, or to the first available T1w when there is no index match.
+* The export uses Python 3.10 with NumPy, SciPy and NiBabel. They write
+  independent NIfTI copies and new JSON sidecars containing allowed acquisition
+  fields and typed values. Acquisition times, free text, source paths, NIfTI
+  text fields and extensions are stripped. Original DICOMs, scanner/physio
+  logs, NORDIC diaries, config snapshots, import staging, no-RF provenance
+  files and processed derivatives stay in restricted storage. The export root
+  is chosen by the caller; use a coded name. Standard task names are retained
+  and custom task/prefix names are mapped to generic task labels. Check the
+  exported task names and prefixes when configuring a separate processing job.
+* Review **every** exported T1w/T2w for residual facial features and any
+  encroachment on brain tissue, including each T2w mask registration. Functional
+  images, SBRefs and field maps retain their voxel values and may need additional
+  review for facial coverage or burned-in text. The JSON receipt records
+  `visual_review: pending`. The export alone does not certify absence of PHI.
+  Use the private, full head anatomy for CHARM, scalp modeling and TANS.
+
 ## Expected Input Layout
 
 The default task is resting state:

@@ -12,6 +12,13 @@ usage() {
 Usage:
   mefmri_import.sh [--input-type auto|raw|bids] <INPUT> <...backend args...>
 
+Private import and optional de-identified export:
+  Append --de-identify NEW_CODED_EXPORT [--face-method deface|scramble|mideface] to a raw or BIDS import.
+  For an already imported subject (or a single T1w .nii.gz):
+    mefmri_import.sh --de-identify-only PRIVATE_SOURCE NEW_CODED_EXPORT [--face-method deface|scramble|mideface]
+  Default: deface (FSL fsl_deface). deface and scramble use FSL and Python. mideface optionally uses external FreeSurfer.
+  Review every image before release. See docs/setup-and-inputs.md.
+
 Common examples:
   # Raw scanner export/DICOM directory. Existing raw-import arguments are passed through.
   mefmri_import.sh /path/to/raw_dicom_export /path/to/study/ME001 config/mefmri_import_raw_config.sh --session 1 --nordic
@@ -41,6 +48,10 @@ EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == "--de-identify-only" ]]; then
+  shift
+  exec "${PIPELINE_PYTHON:-python3}" "$SCRIPT_DIR/../lib/mefmri_deidentify.py" "$@"
+fi
 RAW_IMPORTER="$SCRIPT_DIR/mefmri_import_raw.sh"
 BIDS_IMPORTER="$SCRIPT_DIR/mefmri_import_bids.sh"
 
@@ -262,7 +273,34 @@ case "$INPUT_TYPE" in
   *) die "--input-type must be auto, raw, or bids (got '$INPUT_TYPE')" ;;
 esac
 
-ARGS=("$@")
+ARGS=()
+EXPORT_DIR=""
+FACE_METHOD=""
+while (( $# )); do
+  case "$1" in
+    --de-identify)
+      [[ -z "$EXPORT_DIR" && -n "${2:-}" && "$2" != --* ]] || die "Specify one new export directory after --de-identify"
+      EXPORT_DIR="$2"
+      shift 2
+      ;;
+    --face-method)
+      [[ -z "$FACE_METHOD" && ( "${2:-}" == deface || "${2:-}" == scramble || "${2:-}" == mideface ) ]] || die "--face-method requires deface, scramble or mideface"
+      FACE_METHOD="$2"
+      shift 2
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+[[ -n "$EXPORT_DIR" || -z "$FACE_METHOD" ]] || die "--face-method requires --de-identify NEW_CODED_EXPORT"
+if [[ -n "$EXPORT_DIR" ]]; then
+  [[ ! -e "$EXPORT_DIR" && ! -L "$EXPORT_DIR" ]] || die "Choose a new coded export directory"
+  if has_flag "--prepare-nordic-commands-only" "${ARGS[@]}"; then
+    die "Complete queued NORDIC commands before using --de-identify-only"
+  fi
+fi
 DISPATCH_ARGS=()
 
 if [[ "$INPUT_TYPE" == "auto" ]]; then
@@ -285,11 +323,26 @@ case "$INPUT_TYPE" in
   raw)
     strip_unified_args ARGS DISPATCH_ARGS
     echo "[import] detected input_type=raw"
-    exec "$RAW_IMPORTER" "${DISPATCH_ARGS[@]}"
+    if [[ -z "$EXPORT_DIR" ]]; then exec "$RAW_IMPORTER" "${DISPATCH_ARGS[@]}"; fi
+    private_subject="$(get_arg_value --subject-dir "${DISPATCH_ARGS[@]}" || true)"
+    private_subject="${private_subject:-${DISPATCH_ARGS[1]:-}}"
+    "$RAW_IMPORTER" "${DISPATCH_ARGS[@]}"
+    if has_flag --dry-run "${DISPATCH_ARGS[@]}"; then
+      echo "[import] Preview complete. De-identification runs after a completed import."
+      exit 0
+    fi
     ;;
   bids)
     build_bids_args ARGS DISPATCH_ARGS
     echo "[import] detected input_type=bids"
-    exec "$BIDS_IMPORTER" "${DISPATCH_ARGS[@]}"
+    if [[ -z "$EXPORT_DIR" ]]; then exec "$BIDS_IMPORTER" "${DISPATCH_ARGS[@]}"; fi
+    private_subject="${DISPATCH_ARGS[2]}"
+    "$BIDS_IMPORTER" "${DISPATCH_ARGS[@]}"
     ;;
 esac
+
+export_args=("$private_subject" "$EXPORT_DIR")
+if [[ -n "$FACE_METHOD" ]]; then
+  export_args+=(--face-method "$FACE_METHOD")
+fi
+exec "${PIPELINE_PYTHON:-python3}" "$SCRIPT_DIR/../lib/mefmri_deidentify.py" "${export_args[@]}"

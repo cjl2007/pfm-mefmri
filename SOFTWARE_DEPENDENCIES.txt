@@ -341,6 +341,19 @@ Container execution:
 5) Optional / Conditional Dependencies
 --------------------------------------
 
+Imported image de-identification (optional)
+- The default face method uses the installed FSL fsl_deface and fslreorient2std.
+  T2w mask transfer also uses FLIRT. Lab FSL version: 6.0.4:ddd0a010.
+- Optional native scrambling uses FSL BET, NumPy, SciPy and NiBabel. T2w mask
+  transfer also uses FLIRT. Facial tissue intensities are shuffled in place
+  on a separate export copy.
+- The optional mideface method uses MiDeFace, SAMSEG and its atlas from an
+  external FreeSurfer installation (lab 8.1.0). Set MIDEFACE_HOME to its
+  root. FreeSurfer 6.0.0 remains the reference for main reconstruction.
+- All export modes use the main Python environment with nibabel, numpy and scipy.
+  See docs/setup-and-inputs.md, Optional de-identified export.
+
+
 A. ANTs
 Only needed if:
 - `APPLY_N4_BIAS=1`
